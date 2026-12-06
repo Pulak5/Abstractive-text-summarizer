@@ -201,6 +201,78 @@ def test_summarizer_hierarchical_map_reduce_and_led_attention() -> None:
         assert "global_attention_mask" in dummy_model.last_generate_kwargs
 
 
+def test_summarizer_cloud_backend_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    mock_client = MagicMock()
+    mock_client.summarization.return_value = SimpleNamespace(
+        summary_text="Cloud generated concise summary."
+    )
+
+    with (
+        patch("src.summarizer.AutoTokenizer.from_pretrained") as mock_tok,
+        patch("src.summarizer.AutoModelForSeq2SeqLM.from_pretrained") as mock_model,
+        patch("huggingface_hub.InferenceClient", return_value=mock_client) as mock_cls,
+    ):
+        summarizer = AbstractiveSummarizer(
+            model_name="sshleifer/distilbart-cnn-12-6",
+            backend="cloud",
+        )
+        mock_tok.assert_not_called()
+        mock_model.assert_not_called()
+
+        result = summarizer.summarize(
+            "Short article for cloud inference testing.",
+            backend="cloud",
+            hf_token="hf_test_token_123",
+        )
+
+    mock_cls.assert_called_once_with(token="hf_test_token_123", timeout=60)
+    mock_client.summarization.assert_called_once()
+    assert result.summary == "Cloud generated concise summary."
+    assert result.backend == "cloud"
+    assert result.device == "hf-inference-api"
+    assert result.num_chunks == 1
+
+
+def test_summarizer_cloud_missing_token_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    summarizer = AbstractiveSummarizer(
+        model_name="sshleifer/distilbart-cnn-12-6",
+        backend="cloud",
+    )
+    with pytest.raises(RuntimeError, match="HF_TOKEN"):
+        summarizer.summarize("Some text to summarize.", backend="cloud", hf_token=None)
+
+
+def test_summarizer_cloud_http_errors_raise_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_env_token")
+
+    err_401 = Exception("Unauthorized")
+    err_401.response = SimpleNamespace(status_code=401)
+    mock_client = MagicMock()
+    mock_client.summarization.side_effect = err_401
+
+    summarizer = AbstractiveSummarizer(
+        model_name="sshleifer/distilbart-cnn-12-6",
+        backend="cloud",
+    )
+    with patch("huggingface_hub.InferenceClient", return_value=mock_client):
+        with pytest.raises(RuntimeError, match="401"):
+            summarizer.summarize("Text triggering auth error.", backend="cloud")
+
+    err_503 = Exception("Model loading")
+    err_503.response = SimpleNamespace(status_code=503)
+    mock_client.summarization.side_effect = err_503
+
+    with patch("huggingface_hub.InferenceClient", return_value=mock_client):
+        with pytest.raises(RuntimeError, match="503"):
+            summarizer.summarize("Text triggering cold-start error.", backend="cloud")
+
+
 # ---------------------------------------------------------------------------
 # Evaluator Tests
 # ---------------------------------------------------------------------------
@@ -236,11 +308,14 @@ def test_evaluator_computes_rouge_and_operational_metrics() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_api_health_and_models() -> None:
+def test_api_health_and_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
     client = TestClient(app)
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
-    assert health_resp.json()["status"] == "ok"
+    health_body = health_resp.json()
+    assert health_body["status"] == "ok"
+    assert health_body["hf_token_configured"] is True
 
     models_resp = client.get("/models")
     assert models_resp.status_code == 200
@@ -283,3 +358,25 @@ def test_api_summarize_text_and_file() -> None:
             files={"file": ("image.png", b"1234", "image/png")},
         )
         assert bad_resp.status_code == 400
+
+
+def test_api_summarize_cloud_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    mock_client = MagicMock()
+    mock_client.summarization.return_value = {"summary_text": "API cloud summary."}
+
+    with patch("huggingface_hub.InferenceClient", return_value=mock_client):
+        model_manager._cache.clear()
+        client = TestClient(app)
+        resp = client.post(
+            "/summarize",
+            json={
+                "text": "Article text routed through cloud inference.",
+                "backend": "cloud",
+                "hf_token": "hf_api_token",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["summary"] == "API cloud summary."
+        assert body["backend"] == "cloud"

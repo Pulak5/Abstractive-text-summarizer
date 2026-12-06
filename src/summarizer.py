@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import huggingface_hub
 import torch
 import yaml
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -67,9 +70,48 @@ class SummarizationResult:
     reduction_percent: float
     latency_seconds: float
     chunk_summaries: list[str] = field(default_factory=list)
+    backend: str = "local"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+class _HeuristicTokenizer:
+    """Lightweight word-based token estimator (~1.3 tokens/word) for cloud mode."""
+
+    model_max_length = 1024
+
+    def __init__(self) -> None:
+        self._last_words: list[str] = []
+
+    def __call__(
+        self,
+        text: str,
+        add_special_tokens: bool = False,
+        truncation: bool = False,
+        max_length: Optional[int] = None,
+        return_attention_mask: bool = False,
+    ) -> dict[str, list[int]]:
+        words = text.split()
+        self._last_words = words
+        if not words:
+            return {"input_ids": []}
+        target_len = max(len(words), int(math.ceil(len(words) * 1.3)))
+        ids: list[int] = list(range(1, len(words) + 1))
+        extra = target_len - len(words)
+        if extra > 0:
+            ids.extend([0] * extra)
+        if truncation and max_length is not None:
+            ids = ids[:max_length]
+        return {"input_ids": ids}
+
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        words = [
+            self._last_words[tid - 1]
+            for tid in token_ids
+            if 1 <= tid <= len(self._last_words)
+        ]
+        return " ".join(words)
 
 
 def load_config(config_path: Optional[Union[str, Path]] = None) -> dict[str, Any]:
@@ -91,11 +133,26 @@ class AbstractiveSummarizer:
         config_path: Optional[Union[str, Path]] = None,
         device: Optional[str] = None,
         preprocessor: Optional[TextPreprocessor] = None,
+        backend: Optional[str] = None,
     ) -> None:
         self.config = load_config(config_path)
         models_cfg = self.config.get("models", {})
         self.model_name = model_name or models_cfg.get(
             "default", "sshleifer/distilbart-cnn-12-6"
+        )
+
+        inference_cfg = self.config.get("inference", {})
+        resolved_backend = (
+            backend or inference_cfg.get("default_backend", "local")
+        ).lower()
+        if resolved_backend not in ("local", "cloud"):
+            raise ValueError(
+                f"Unsupported inference backend '{resolved_backend}'. "
+                "Expected 'local' or 'cloud'."
+            )
+        self.backend: str = resolved_backend
+        self.cloud_timeout_seconds: int = int(
+            inference_cfg.get("cloud_timeout_seconds", 60)
         )
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -134,8 +191,11 @@ class AbstractiveSummarizer:
 
         self.tokenizer: Any = None
         self.model: Any = None
-        self.max_input_tokens: int = 1024
-        self._load_model(self.model_name)
+        self.max_input_tokens: int = self._resolve_max_input_tokens(
+            self.model_name, None
+        )
+        if self.backend == "local":
+            self._load_model(self.model_name)
 
     def _resolve_max_input_tokens(self, model_name: str, tokenizer: Any) -> int:
         registry = self.config.get("models", {}).get("registry", {})
@@ -143,6 +203,9 @@ class AbstractiveSummarizer:
             return int(registry[model_name]["max_input_tokens"])
         if model_name in KNOWN_MODEL_MAX_TOKENS:
             return KNOWN_MODEL_MAX_TOKENS[model_name]
+
+        if tokenizer is None:
+            return 1024
 
         tok_max = getattr(tokenizer, "model_max_length", 1024)
         # Hugging Face tokenizers sometimes use huge sentinel ints (e.g., 1e30)
@@ -229,6 +292,82 @@ class AbstractiveSummarizer:
         summary = self.tokenizer.decode(output_ids[0], skip_special_tokens=True)
         return summary.strip()
 
+    def _summarize_chunk_cloud(
+        self,
+        chunk_text: str,
+        model_name: str,
+        gen_config: GenerationConfig,
+        hf_token: str | None,
+    ) -> str:
+        """Summarize a single chunk via the Hugging Face Serverless Inference API."""
+        token = hf_token or os.getenv("HF_TOKEN")
+        if not token:
+            raise RuntimeError(
+                "Hugging Face API token (HF_TOKEN) is required for cloud inference. "
+                "Provide a valid HF_TOKEN or switch to backend='local'."
+            )
+
+        client = huggingface_hub.InferenceClient(
+            token=token,
+            timeout=self.cloud_timeout_seconds,
+        )
+        parameters: dict[str, Any] = {
+            "min_length": gen_config.min_length,
+            "max_length": gen_config.max_length,
+            "num_beams": gen_config.num_beams,
+            "no_repeat_ngram_size": gen_config.no_repeat_ngram_size,
+            "length_penalty": gen_config.length_penalty,
+            "early_stopping": gen_config.early_stopping,
+        }
+
+        try:
+            response = client.summarization(
+                chunk_text,
+                model=model_name,
+                parameters=parameters,
+            )
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in (401, 403):
+                raise RuntimeError(
+                    f"Hugging Face cloud authentication failed (HTTP {status_code}). "
+                    "Please provide a valid HF_TOKEN or switch to backend='local'."
+                ) from exc
+            if status_code in (429, 503):
+                raise RuntimeError(
+                    f"Hugging Face cloud endpoint is rate-limited or cold-starting "
+                    f"(HTTP {status_code}). Please retry shortly or switch to backend='local'."
+                ) from exc
+            raise RuntimeError(
+                f"Hugging Face cloud inference failed: {exc}. "
+                "Please check your HF_TOKEN and connection or switch to backend='local'."
+            ) from exc
+
+        if isinstance(response, str):
+            return response.strip()
+        if isinstance(response, dict):
+            return str(response.get("summary_text", "")).strip()
+        summary_text = getattr(response, "summary_text", None)
+        if summary_text is not None:
+            return str(summary_text).strip()
+        return str(response).strip()
+
+    def _summarize_chunk(
+        self,
+        chunk_text: str,
+        gen_cfg: GenerationConfig,
+        backend: str,
+        hf_token: Optional[str],
+    ) -> str:
+        if backend == "cloud":
+            return self._summarize_chunk_cloud(
+                chunk_text=chunk_text,
+                model_name=self.model_name,
+                gen_config=gen_cfg,
+                hf_token=hf_token,
+            )
+        return self._summarize_single_chunk(chunk_text, gen_cfg)
+
     def _hierarchical_reduce(
         self,
         texts: list[str],
@@ -236,19 +375,28 @@ class AbstractiveSummarizer:
         max_chunk_tokens: int,
         overlap_sentences: int,
         depth: int = 0,
+        backend: str = "local",
+        hf_token: Optional[str] = None,
+        tokenizer: Any = None,
     ) -> tuple[str, list[str]]:
         """Map-reduce summarization with recursive reduction for very long documents."""
-        chunk_summaries = [self._summarize_single_chunk(chunk, gen_cfg) for chunk in texts]
+        active_tokenizer = tokenizer if tokenizer is not None else self.tokenizer
+        chunk_summaries = [
+            self._summarize_chunk(chunk, gen_cfg, backend=backend, hf_token=hf_token)
+            for chunk in texts
+        ]
         combined = "\n\n".join(s for s in chunk_summaries if s)
 
         if not combined:
             return "", chunk_summaries
 
         combined_tokens = len(
-            self.preprocessor._encode_without_special_tokens(self.tokenizer, combined)
+            self.preprocessor._encode_without_special_tokens(active_tokenizer, combined)
         )
         if combined_tokens <= max_chunk_tokens:
-            final_summary = self._summarize_single_chunk(combined, gen_cfg)
+            final_summary = self._summarize_chunk(
+                combined, gen_cfg, backend=backend, hf_token=hf_token
+            )
             return final_summary, chunk_summaries
 
         if depth >= self.max_reduce_depth:
@@ -256,17 +404,21 @@ class AbstractiveSummarizer:
                 "Reached max_reduce_depth=%d; performing final truncated reduce.",
                 self.max_reduce_depth,
             )
-            final_summary = self._summarize_single_chunk(combined, gen_cfg)
+            final_summary = self._summarize_chunk(
+                combined, gen_cfg, backend=backend, hf_token=hf_token
+            )
             return final_summary, chunk_summaries
 
         next_chunks = self.preprocessor.chunk_text_by_sentences(
             combined,
-            tokenizer=self.tokenizer,
+            tokenizer=active_tokenizer,
             max_tokens=max_chunk_tokens,
             overlap_sentences=overlap_sentences,
         )
         if len(next_chunks) <= 1:
-            final_summary = self._summarize_single_chunk(combined, gen_cfg)
+            final_summary = self._summarize_chunk(
+                combined, gen_cfg, backend=backend, hf_token=hf_token
+            )
             return final_summary, chunk_summaries
 
         reduced_summary, _ = self._hierarchical_reduce(
@@ -275,6 +427,9 @@ class AbstractiveSummarizer:
             max_chunk_tokens=max_chunk_tokens,
             overlap_sentences=overlap_sentences,
             depth=depth + 1,
+            backend=backend,
+            hf_token=hf_token,
+            tokenizer=active_tokenizer,
         )
         return reduced_summary, chunk_summaries
 
@@ -282,12 +437,37 @@ class AbstractiveSummarizer:
         self,
         text: str,
         overlap_sentences: Optional[int] = None,
+        backend: str = "local",
+        hf_token: str | None = None,
         **generation_overrides: Any,
     ) -> SummarizationResult:
         """Clean, chunk (if needed), and summarize input text."""
         cleaned = self.preprocessor.clean_text(text)
         if not cleaned:
             raise ValueError("Input text is empty after preprocessing.")
+
+        active_backend = (backend or self.backend).lower()
+        if active_backend not in ("local", "cloud"):
+            raise ValueError(
+                f"Unsupported backend '{active_backend}'. Must be 'local' or 'cloud'."
+            )
+
+        resolved_token = hf_token or os.getenv("HF_TOKEN")
+        if active_backend == "cloud":
+            if not resolved_token:
+                raise RuntimeError(
+                    "Hugging Face API token (HF_TOKEN) is required for cloud inference. "
+                    "Provide a valid HF_TOKEN or switch to backend='local'."
+                )
+            active_tokenizer: Any = _HeuristicTokenizer()
+            model_max = self._resolve_max_input_tokens(self.model_name, None)
+            device_label = "hf-inference-api"
+        else:
+            if self.model is None or self.tokenizer is None:
+                self._load_model(self.model_name)
+            active_tokenizer = self.tokenizer
+            model_max = self.max_input_tokens
+            device_label = self.device
 
         start_time = time.perf_counter()
         gen_cfg = self._build_generation_config(generation_overrides)
@@ -298,13 +478,13 @@ class AbstractiveSummarizer:
         )
 
         # Leave a 16-token safety margin for BOS/EOS special tokens
-        safe_max_tokens = max(64, self.max_input_tokens - 16)
+        safe_max_tokens = max(64, model_max - 16)
         if self.configured_max_chunk_tokens is not None:
             safe_max_tokens = min(safe_max_tokens, int(self.configured_max_chunk_tokens))
 
         chunks = self.preprocessor.chunk_text_by_sentences(
             cleaned,
-            tokenizer=self.tokenizer,
+            tokenizer=active_tokenizer,
             max_tokens=safe_max_tokens,
             overlap_sentences=overlap,
         )
@@ -312,7 +492,9 @@ class AbstractiveSummarizer:
             chunks = [cleaned]
 
         if len(chunks) == 1:
-            final_summary = self._summarize_single_chunk(chunks[0], gen_cfg)
+            final_summary = self._summarize_chunk(
+                chunks[0], gen_cfg, backend=active_backend, hf_token=resolved_token
+            )
             chunk_summaries: list[str] = []
         else:
             final_summary, chunk_summaries = self._hierarchical_reduce(
@@ -321,6 +503,9 @@ class AbstractiveSummarizer:
                 max_chunk_tokens=safe_max_tokens,
                 overlap_sentences=overlap,
                 depth=0,
+                backend=active_backend,
+                hf_token=resolved_token,
+                tokenizer=active_tokenizer,
             )
 
         latency = time.perf_counter() - start_time
@@ -332,7 +517,7 @@ class AbstractiveSummarizer:
         return SummarizationResult(
             summary=final_summary,
             model_name=self.model_name,
-            device=self.device,
+            device=device_label,
             num_chunks=len(chunks),
             input_words=input_words,
             summary_words=summary_words,
@@ -340,12 +525,15 @@ class AbstractiveSummarizer:
             reduction_percent=reduction_percent,
             latency_seconds=round(latency, 4),
             chunk_summaries=chunk_summaries,
+            backend=active_backend,
         )
 
     def summarize_file(
         self,
         file_path: Union[str, Path],
         overlap_sentences: Optional[int] = None,
+        backend: str = "local",
+        hf_token: str | None = None,
         **generation_overrides: Any,
     ) -> SummarizationResult:
         """Extract text from a .txt, .md, or .pdf file and summarize it."""
@@ -353,5 +541,7 @@ class AbstractiveSummarizer:
         return self.summarize(
             text,
             overlap_sentences=overlap_sentences,
+            backend=backend,
+            hf_token=hf_token,
             **generation_overrides,
         )

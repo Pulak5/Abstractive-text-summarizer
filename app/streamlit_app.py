@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,14 @@ SAMPLE_ARTICLE = (
 
 @st.cache_resource(show_spinner="Loading Hugging Face model...")
 def get_local_summarizer(model_name: str) -> AbstractiveSummarizer:
-    """Cache loaded AbstractiveSummarizer instances across Streamlit reruns."""
-    return AbstractiveSummarizer(model_name=model_name)
+    """Cache loaded local AbstractiveSummarizer instances across Streamlit reruns."""
+    return AbstractiveSummarizer(model_name=model_name, backend="local")
+
+
+@st.cache_resource(show_spinner="Initializing cloud inference client...")
+def get_cloud_summarizer(model_name: str) -> AbstractiveSummarizer:
+    """Cache lightweight cloud-mode AbstractiveSummarizer instances (no model download)."""
+    return AbstractiveSummarizer(model_name=model_name, backend="cloud")
 
 
 def summarize_via_api(
@@ -85,12 +92,16 @@ def render_results(result: dict[str, Any]) -> None:
     st.subheader("Generated Summary")
     st.success(result["summary"])
 
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Input Words", f"{result['input_words']:,}")
-    col2.metric("Summary Words", f"{result['summary_words']:,}")
-    col3.metric("Compression Ratio", f"{result['compression_ratio']:.2f}")
-    col4.metric("Chunks", str(result["num_chunks"]))
-    col5.metric("Latency", f"{result['latency_seconds']:.2f}s")
+    backend_raw = str(result.get("backend", "local")).lower()
+    backend_label = "Cloud" if backend_raw == "cloud" else "Local"
+
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
+    col1.metric("Backend", backend_label)
+    col2.metric("Input Words", f"{result['input_words']:,}")
+    col3.metric("Summary Words", f"{result['summary_words']:,}")
+    col4.metric("Compression Ratio", f"{result['compression_ratio']:.2f}")
+    col5.metric("Chunks", str(result["num_chunks"]))
+    col6.metric("Latency", f"{result['latency_seconds']:.2f}s")
 
     st.download_button(
         label="Download Summary (.txt)",
@@ -134,17 +145,43 @@ def main() -> None:
         "chunking and hierarchical map-reduce."
     )
 
+    MODE_LOCAL = "Local Engine (PyTorch GPU/CPU)"
+    MODE_CLOUD = "Cloud Inference (Hugging Face API)"
+    MODE_API = "FastAPI Backend Service"
+
     with st.sidebar:
         st.header("Configuration")
 
         execution_mode = st.radio(
             "Execution Mode",
-            options=["Local Pipeline", "FastAPI Backend"],
+            options=[MODE_LOCAL, MODE_CLOUD, MODE_API],
             index=0,
         )
         api_url = "http://localhost:8000"
-        if execution_mode == "FastAPI Backend":
+        api_backend = "local"
+        hf_token_input = os.getenv("HF_TOKEN", "")
+
+        if execution_mode == MODE_CLOUD:
+            hf_token_input = st.text_input(
+                "Hugging Face Token (HF_TOKEN)",
+                value=hf_token_input,
+                type="password",
+                help="Free Read token from huggingface.co/settings/tokens. No local GPU or model download required.",
+            )
+        elif execution_mode == MODE_API:
             api_url = st.text_input("FastAPI Base URL", value=api_url)
+            api_backend = st.selectbox(
+                "API Inference Backend",
+                options=["local", "cloud"],
+                index=0,
+            )
+            if api_backend == "cloud":
+                hf_token_input = st.text_input(
+                    "Hugging Face Token (HF_TOKEN)",
+                    value=hf_token_input,
+                    type="password",
+                    help="Optional if HF_TOKEN is already configured on the FastAPI server.",
+                )
 
         selected_model = st.selectbox(
             "Model",
@@ -236,11 +273,27 @@ def main() -> None:
         if st.button("Summarize Text", type="primary", disabled=not input_text.strip()):
             with st.spinner("Generating abstractive summary..."):
                 try:
-                    if execution_mode == "Local Pipeline":
+                    if execution_mode == MODE_LOCAL:
                         summarizer = get_local_summarizer(selected_model)
                         res = summarizer.summarize(
                             input_text,
                             overlap_sentences=overlap_sentences,
+                            backend="local",
+                            num_beams=num_beams,
+                            no_repeat_ngram_size=no_repeat_ngram_size,
+                            length_penalty=length_penalty,
+                            min_length=int(min_length),
+                            max_length=int(max_length),
+                            early_stopping=early_stopping,
+                        )
+                        result_dict = res.to_dict()
+                    elif execution_mode == MODE_CLOUD:
+                        summarizer = get_cloud_summarizer(selected_model)
+                        res = summarizer.summarize(
+                            input_text,
+                            overlap_sentences=overlap_sentences,
+                            backend="cloud",
+                            hf_token=hf_token_input.strip() or None,
                             num_beams=num_beams,
                             no_repeat_ngram_size=no_repeat_ngram_size,
                             length_penalty=length_penalty,
@@ -255,6 +308,12 @@ def main() -> None:
                             payload={
                                 "text": input_text,
                                 "model_name": selected_model,
+                                "backend": api_backend,
+                                "hf_token": (
+                                    hf_token_input.strip() or None
+                                    if api_backend == "cloud"
+                                    else None
+                                ),
                                 "num_beams": num_beams,
                                 "no_repeat_ngram_size": no_repeat_ngram_size,
                                 "length_penalty": length_penalty,
@@ -281,29 +340,51 @@ def main() -> None:
         ):
             with st.spinner("Extracting text and generating summary..."):
                 try:
-                    if execution_mode == "Local Pipeline":
+                    if execution_mode in (MODE_LOCAL, MODE_CLOUD):
                         prep = TextPreprocessor()
                         extracted = prep.extract_text_from_file(
                             uploaded_file.getvalue(),
                             filename=uploaded_file.name,
                         )
-                        summarizer = get_local_summarizer(selected_model)
-                        res = summarizer.summarize(
-                            extracted,
-                            overlap_sentences=overlap_sentences,
-                            num_beams=num_beams,
-                            no_repeat_ngram_size=no_repeat_ngram_size,
-                            length_penalty=length_penalty,
-                            min_length=int(min_length),
-                            max_length=int(max_length),
-                            early_stopping=early_stopping,
-                        )
+                        if execution_mode == MODE_LOCAL:
+                            summarizer = get_local_summarizer(selected_model)
+                            res = summarizer.summarize(
+                                extracted,
+                                overlap_sentences=overlap_sentences,
+                                backend="local",
+                                num_beams=num_beams,
+                                no_repeat_ngram_size=no_repeat_ngram_size,
+                                length_penalty=length_penalty,
+                                min_length=int(min_length),
+                                max_length=int(max_length),
+                                early_stopping=early_stopping,
+                            )
+                        else:
+                            summarizer = get_cloud_summarizer(selected_model)
+                            res = summarizer.summarize(
+                                extracted,
+                                overlap_sentences=overlap_sentences,
+                                backend="cloud",
+                                hf_token=hf_token_input.strip() or None,
+                                num_beams=num_beams,
+                                no_repeat_ngram_size=no_repeat_ngram_size,
+                                length_penalty=length_penalty,
+                                min_length=int(min_length),
+                                max_length=int(max_length),
+                                early_stopping=early_stopping,
+                            )
                         result_dict = res.to_dict()
                     else:
                         result_dict = summarize_via_api(
                             api_url,
                             payload={
                                 "model_name": selected_model,
+                                "backend": api_backend,
+                                "hf_token": (
+                                    hf_token_input.strip() or None
+                                    if api_backend == "cloud"
+                                    else None
+                                ),
                                 "num_beams": num_beams,
                                 "no_repeat_ngram_size": no_repeat_ngram_size,
                                 "length_penalty": length_penalty,
